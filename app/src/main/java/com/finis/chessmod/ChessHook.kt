@@ -1,9 +1,13 @@
 package com.finis.chessmod
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -15,7 +19,6 @@ import android.view.ViewGroup
 import android.widget.*
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
@@ -38,7 +41,7 @@ class ChessHook : IXposedHookLoadPackage {
 
         var visualStyle = 0          // 0 = Стрелки, 1 = Квадраты, 2 = Пульс, 3 = Кристалл
         var rainbow = false
-        var yOffsetDp = 0            // Калибровка доски по вертикали (-120..+120 dp)
+        var yOffsetDp = 0
         var showCalibFrame = false
 
         var colorFrom = Color.parseColor("#00E5A0")
@@ -49,11 +52,8 @@ class ChessHook : IXposedHookLoadPackage {
         var hideCircle = false
     }
 
-    private val prefs by lazy {
-        XSharedPreferences("com.finis.chessmod", "maga_prefs").apply { makeWorldReadable() }
-    }
-
     private var exploitActive = false
+    private var receiverRegistered = false
     private var currentActivity: WeakReference<Activity>? = null
     private var overlayView: BoardOverlayView? = null
     private var floatingBtn: TextView? = null
@@ -63,7 +63,6 @@ class ChessHook : IXposedHookLoadPackage {
     private val calcExecutor = Executors.newSingleThreadExecutor()
     private val engineSearchDepth = AtomicInteger(0)
 
-    // Фильтр реального хода (отсекает проверку легальных ходов)
     private val burstLock = Any()
     private val burstArgCounts = IdentityHashMap<Any, Int>()
     private var burstFirstResult: Any? = null
@@ -79,28 +78,78 @@ class ChessHook : IXposedHookLoadPackage {
     private val fenTurnRegex = Regex("\\s([wb])\\s[KQkq-]+\\s")
     private val wordTurnRegex = Regex("(?:turn|side|color|active)\\w*\\s*=\\s*(WHITE|BLACK|W|B)", RegexOption.IGNORE_CASE)
 
+    private fun saveInternalState(ctx: Context, active: Boolean) {
+        try {
+            ctx.applicationContext
+                .getSharedPreferences("maga_internal_state", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("active", active)
+                .apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun loadInternalState(ctx: Context): Boolean {
+        return try {
+            ctx.applicationContext
+                .getSharedPreferences("maga_internal_state", Context.MODE_PRIVATE)
+                .getBoolean("active", false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun ensureReceiver(act: Activity) {
+        if (receiverRegistered) return
+        receiverRegistered = true
+        val appCtx = act.applicationContext
+        val filter = IntentFilter("com.finis.chessmod.SET_EXPLOIT")
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val en = intent?.getBooleanExtra("enabled", true) ?: return
+                exploitActive = en
+                saveInternalState(appCtx, en)
+                mainHandler.post {
+                    val cur = currentActivity?.get() ?: return@post
+                    if (en) attachUi(cur) else detachUi(cur)
+                }
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                XposedHelpers.callMethod(appCtx, "registerReceiver", rx, filter, 2)
+            } else {
+                appCtx.registerReceiver(rx, filter)
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("MagaCheat receiver err: ${t.message}")
+        }
+    }
+
+    private fun applyIntentFlag(act: Activity, intent: Intent?) {
+        if (intent != null && intent.hasExtra("maga_exploit")) {
+            val flag = intent.getBooleanExtra("maga_exploit", true)
+            intent.removeExtra("maga_exploit")
+            exploitActive = flag
+            saveInternalState(act, flag)
+        } else {
+            exploitActive = loadInternalState(act)
+        }
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.jacobstinson.chess") return
         val cl = lpparam.classLoader
 
-        // 1. Запуск оверлея при переходе из лаунчера
+        // 1. Обработка возврата в уже запущенную игру по кнопке из лаунчера
         XposedHelpers.findAndHookMethod(
-            Activity::class.java, "onResume",
+            Activity::class.java, "onNewIntent", Intent::class.java,
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val act = param.thisObject as? Activity ?: return
+                    val newIntent = param.args[0] as? Intent
                     currentActivity = WeakReference(act)
-
-                    val fromIntent = act.intent?.getBooleanExtra("maga_exploit", false) == true
-                    if (fromIntent) {
-                        exploitActive = true
-                    } else {
-                        prefs.reload()
-                        if (prefs.file.canRead()) {
-                            exploitActive = prefs.getBoolean("exploit_enabled", exploitActive)
-                        }
-                    }
-
+                    ensureReceiver(act)
+                    applyIntentFlag(act, newIntent)
                     mainHandler.post {
                         if (exploitActive) attachUi(act) else detachUi(act)
                     }
@@ -108,7 +157,23 @@ class ChessHook : IXposedHookLoadPackage {
             }
         )
 
-        // 2. Блок рекурсии: отмечаем, когда движок w0.j0.d считает дерево ходов
+        // 2. Запуск оверлея при открытии игры
+        XposedHelpers.findAndHookMethod(
+            Activity::class.java, "onResume",
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val act = param.thisObject as? Activity ?: return
+                    currentActivity = WeakReference(act)
+                    ensureReceiver(act)
+                    applyIntentFlag(act, act.intent)
+                    mainHandler.post {
+                        if (exploitActive) attachUi(act) else detachUi(act)
+                    }
+                }
+            }
+        )
+
+        // 3. Блок рекурсии w0.j0.d
         val j0Class = XposedHelpers.findClass("w0.j0", cl)
         try {
             XposedHelpers.findAndHookMethod(
@@ -131,7 +196,7 @@ class ChessHook : IXposedHookLoadPackage {
             XposedBridge.log("MagaCheat j0 hook err: ${t.message}")
         }
 
-        // 3. Тупой бот
+        // 4. Тупой бот
         XposedHelpers.findAndHookMethod(
             "wf.b", cl, "a", "yf.m",
             object : XC_MethodHook() {
@@ -143,7 +208,7 @@ class ChessHook : IXposedHookLoadPackage {
             }
         )
 
-        // 4. Отлов реального изменения позиции (без лагов и фейковых веток)
+        // 5. Отлов реального изменения позиции
         XposedHelpers.findAndHookMethod(
             "yf.p", cl, "i", "yf.e", "yf.f", Boolean::class.javaPrimitiveType,
             object : XC_MethodHook() {
@@ -252,9 +317,7 @@ class ChessHook : IXposedHookLoadPackage {
     }
 
     private fun detectWhiteTurn(stateStr: String): Boolean? {
-        fenTurnRegex.find(stateStr)?.let {
-            return it.groupValues[1] == "w"
-        }
+        fenTurnRegex.find(stateStr)?.let { return it.groupValues[1] == "w" }
         wordTurnRegex.find(stateStr)?.let {
             val v = it.groupValues[1].uppercase()
             return v == "WHITE" || v == "W"
@@ -572,7 +635,6 @@ class ChessHook : IXposedHookLoadPackage {
             }
         }
 
-        // Кнопка ручной проверки автохода
         val btnStep = TextView(act).apply {
             val moveLabel = if (lastBestFrom != null && lastBestTo != null) " ($lastBestFrom → $lastBestTo)" else ""
             text = "▶ Сделать лучший ход сейчас$moveLabel"
@@ -633,8 +695,7 @@ class ChessHook : IXposedHookLoadPackage {
                     Cfg.yOffsetDp = p - 120
                     Cfg.showCalibFrame = true
                     yTxt.text = "Калибровка доски (сдвиг Y): ${Cfg.yOffsetDp} dp"
-                    val rect = findBoardRect(act)
-                    overlayView?.updateRectOnly(rect)
+                    overlayView?.updateRectOnly(findBoardRect(act))
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -689,6 +750,7 @@ class ChessHook : IXposedHookLoadPackage {
             ).apply { topMargin = dp(act, 14) }
             setOnClickListener {
                 exploitActive = false
+                saveInternalState(act, false)
                 detachUi(act)
             }
         }

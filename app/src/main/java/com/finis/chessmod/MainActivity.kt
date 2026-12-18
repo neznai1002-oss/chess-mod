@@ -18,16 +18,28 @@ class MainActivity : Activity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     @Suppress("DEPRECATION")
+    private fun savePrefsSafe(enabled: Boolean): Boolean {
+        return try {
+            val prefs = getSharedPreferences("maga_prefs", Context.MODE_WORLD_READABLE)
+            prefs.edit().putBoolean("exploit_enabled", enabled).apply()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun sendToggleBroadcast(enabled: Boolean) {
+        val b = Intent("com.finis.chessmod.SET_EXPLOIT").apply {
+            setPackage("com.jacobstinson.chess")
+            putExtra("enabled", enabled)
+        }
+        sendBroadcast(b)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        var xposedActive = true
-        val prefs = try {
-            getSharedPreferences("maga_prefs", Context.MODE_WORLD_READABLE)
-        } catch (e: SecurityException) {
-            xposedActive = false
-            getSharedPreferences("maga_prefs", Context.MODE_PRIVATE)
-        }
+        val gameFound = packageManager.getLaunchIntentForPackage("com.jacobstinson.chess") != null
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -68,9 +80,9 @@ class MainActivity : Activity() {
         }
 
         val status = TextView(this).apply {
-            text = if (xposedActive) "● LSPosed активен" else "● Включи модуль в LSPosed"
+            text = if (gameFound) "● Chess найден — готов к запуску" else "● Игра Chess не найдена"
             textSize = 13f
-            setTextColor(if (xposedActive) Color.parseColor("#00E5A0") else Color.parseColor("#FF5C5C"))
+            setTextColor(if (gameFound) Color.parseColor("#00E5A0") else Color.parseColor("#FF5C5C"))
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(28))
         }
@@ -91,11 +103,16 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setOnClickListener {
-                prefs.edit().putBoolean("exploit_enabled", true).apply()
+                savePrefsSafe(true)
+                sendToggleBroadcast(true)
                 val intent = packageManager.getLaunchIntentForPackage("com.jacobstinson.chess")
                 if (intent != null) {
                     intent.putExtra("maga_exploit", true)
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    intent.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
                     startActivity(intent)
                 } else {
                     Toast.makeText(this@MainActivity, "Игра Chess не найдена", Toast.LENGTH_SHORT).show()
@@ -110,7 +127,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(16), dp(16), dp(6))
             setOnClickListener {
-                prefs.edit().putBoolean("exploit_enabled", false).apply()
+                savePrefsSafe(false)
+                sendToggleBroadcast(false)
                 Toast.makeText(this@MainActivity, "Оверлей отключён", Toast.LENGTH_SHORT).show()
             }
         }
