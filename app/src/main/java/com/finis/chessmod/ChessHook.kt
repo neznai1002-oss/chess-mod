@@ -52,8 +52,9 @@ class ChessHook : IXposedHookLoadPackage {
         var hideCircle = false
     }
 
-    private var exploitActive = false
+    private var exploitActive = true
     private var receiverRegistered = false
+    private var shownStartToast = false
     private var currentActivity: WeakReference<Activity>? = null
     private var overlayView: BoardOverlayView? = null
     private var floatingBtn: TextView? = null
@@ -92,9 +93,9 @@ class ChessHook : IXposedHookLoadPackage {
         return try {
             ctx.applicationContext
                 .getSharedPreferences("maga_internal_state", Context.MODE_PRIVATE)
-                .getBoolean("active", false)
+                .getBoolean("active", true)
         } catch (_: Throwable) {
-            false
+            true
         }
     }
 
@@ -139,43 +140,57 @@ class ChessHook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.jacobstinson.chess") return
         val cl = lpparam.classLoader
+        XposedBridge.log("MagaCheat: loaded in ${lpparam.packageName}")
 
         // 1. Обработка возврата в уже запущенную игру по кнопке из лаунчера
-        XposedHelpers.findAndHookMethod(
-            Activity::class.java, "onNewIntent", Intent::class.java,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val act = param.thisObject as? Activity ?: return
-                    val newIntent = param.args[0] as? Intent
-                    currentActivity = WeakReference(act)
-                    ensureReceiver(act)
-                    applyIntentFlag(act, newIntent)
-                    mainHandler.post {
-                        if (exploitActive) attachUi(act) else detachUi(act)
+        try {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java, "onNewIntent", Intent::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? Activity ?: return
+                        val newIntent = param.args[0] as? Intent
+                        currentActivity = WeakReference(act)
+                        ensureReceiver(act)
+                        applyIntentFlag(act, newIntent)
+                        mainHandler.post {
+                            if (exploitActive) attachUi(act) else detachUi(act)
+                        }
                     }
                 }
-            }
-        )
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("MagaCheat onNewIntent hook err: ${t.message}")
+        }
 
         // 2. Запуск оверлея при открытии игры
-        XposedHelpers.findAndHookMethod(
-            Activity::class.java, "onResume",
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val act = param.thisObject as? Activity ?: return
-                    currentActivity = WeakReference(act)
-                    ensureReceiver(act)
-                    applyIntentFlag(act, act.intent)
-                    mainHandler.post {
-                        if (exploitActive) attachUi(act) else detachUi(act)
+        try {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java, "onResume",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? Activity ?: return
+                        currentActivity = WeakReference(act)
+                        ensureReceiver(act)
+                        applyIntentFlag(act, act.intent)
+                        mainHandler.post {
+                            if (!shownStartToast) {
+                                shownStartToast = true
+                                Toast.makeText(act, "мага Читы уцы: запущен", Toast.LENGTH_SHORT).show()
+                            }
+                            if (exploitActive) attachUi(act) else detachUi(act)
+                        }
                     }
                 }
-            }
-        )
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("MagaCheat onResume hook err: ${t.message}")
+        }
 
         // 3. Блок рекурсии w0.j0.d
-        val j0Class = XposedHelpers.findClass("w0.j0", cl)
+        var j0Class: Class<*>? = null
         try {
+            j0Class = XposedHelpers.findClass("w0.j0", cl)
             XposedHelpers.findAndHookMethod(
                 j0Class, "d",
                 "yf.e",
@@ -197,43 +212,54 @@ class ChessHook : IXposedHookLoadPackage {
         }
 
         // 4. Тупой бот
-        XposedHelpers.findAndHookMethod(
-            "wf.b", cl, "a", "yf.m",
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (!exploitActive || !Cfg.dumbBot) return
-                    val score = param.result as? Int ?: return
-                    param.result = -score
-                }
-            }
-        )
-
-        // 5. Отлов реального изменения позиции
-        XposedHelpers.findAndHookMethod(
-            "yf.p", cl, "i", "yf.e", "yf.f", Boolean::class.javaPrimitiveType,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (!exploitActive) return
-                    if (!Cfg.enabled && !Cfg.autoMove) return
-                    if (engineSearchDepth.get() > 0) return
-
-                    val inputState = param.args[0] ?: return
-                    val resultState = param.result ?: return
-
-                    synchronized(burstLock) {
-                        if (burstFirstResult == null) {
-                            burstFirstResult = resultState
-                        }
-                        burstArgCounts[inputState] = (burstArgCounts[inputState] ?: 0) + 1
-
-                        burstRunnable?.let { mainHandler.removeCallbacks(it) }
-                        val r = Runnable { processBurst(j0Class) }
-                        burstRunnable = r
-                        mainHandler.postDelayed(r, 150L)
+        try {
+            XposedHelpers.findAndHookMethod(
+                "wf.b", cl, "a", "yf.m",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!exploitActive || !Cfg.dumbBot) return
+                        val score = param.result as? Int ?: return
+                        param.result = -score
                     }
                 }
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("MagaCheat wf.b hook err: ${t.message}")
+        }
+
+        // 5. Отлов реального изменения позиции
+        val engineCls = j0Class
+        if (engineCls != null) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                    "yf.p", cl, "i", "yf.e", "yf.f", Boolean::class.javaPrimitiveType,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (!exploitActive) return
+                            if (!Cfg.enabled && !Cfg.autoMove) return
+                            if (engineSearchDepth.get() > 0) return
+
+                            val inputState = param.args[0] ?: return
+                            val resultState = param.result ?: return
+
+                            synchronized(burstLock) {
+                                if (burstFirstResult == null) {
+                                    burstFirstResult = resultState
+                                }
+                                burstArgCounts[inputState] = (burstArgCounts[inputState] ?: 0) + 1
+
+                                burstRunnable?.let { mainHandler.removeCallbacks(it) }
+                                val r = Runnable { processBurst(engineCls) }
+                                burstRunnable = r
+                                mainHandler.postDelayed(r, 150L)
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                XposedBridge.log("MagaCheat yf.p hook err: ${t.message}")
             }
-        )
+        }
     }
 
     private fun processBurst(j0Class: Class<*>) {
@@ -331,36 +357,46 @@ class ChessHook : IXposedHookLoadPackage {
         (v * ctx.resources.displayMetrics.density).toInt()
 
     private fun attachUi(act: Activity) {
-        val decor = act.window.decorView as? FrameLayout ?: return
+        val decor = act.window?.decorView as? FrameLayout ?: return
+        decor.post {
+            try {
+                if (overlayView == null || overlayView?.parent != decor) {
+                    (overlayView?.parent as? ViewGroup)?.removeView(overlayView)
+                    overlayView = BoardOverlayView(act).apply { z = 998f }
+                    decor.addView(
+                        overlayView,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                }
 
-        if (overlayView == null || overlayView?.parent != decor) {
-            (overlayView?.parent as? ViewGroup)?.removeView(overlayView)
-            overlayView = BoardOverlayView(act)
-            decor.addView(
-                overlayView,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-        }
+                if (floatingBtn == null || floatingBtn?.parent != decor) {
+                    (floatingBtn?.parent as? ViewGroup)?.removeView(floatingBtn)
+                    floatingBtn = createFloatingButton(act, decor).apply { z = 999f }
+                    decor.addView(floatingBtn)
+                }
 
-        if (floatingBtn == null || floatingBtn?.parent != decor) {
-            (floatingBtn?.parent as? ViewGroup)?.removeView(floatingBtn)
-            floatingBtn = createFloatingButton(act, decor)
-            decor.addView(floatingBtn)
+                overlayView?.bringToFront()
+                floatingBtn?.bringToFront()
+                updateCircleAppearance(act)
+            } catch (t: Throwable) {
+                XposedBridge.log("MagaCheat attachUi err: ${t.message}")
+            }
         }
-        updateCircleAppearance(act)
     }
 
     private fun detachUi(act: Activity) {
-        val decor = act.window.decorView as? FrameLayout ?: return
-        overlayView?.let { decor.removeView(it) }
-        floatingBtn?.let { decor.removeView(it) }
-        menuContainer?.let { decor.removeView(it) }
-        overlayView = null
-        floatingBtn = null
-        menuContainer = null
+        val decor = act.window?.decorView as? FrameLayout ?: return
+        decor.post {
+            overlayView?.let { decor.removeView(it) }
+            floatingBtn?.let { decor.removeView(it) }
+            menuContainer?.let { decor.removeView(it) }
+            overlayView = null
+            floatingBtn = null
+            menuContainer = null
+        }
     }
 
     private fun updateCircleAppearance(act: Activity) {
@@ -386,7 +422,7 @@ class ChessHook : IXposedHookLoadPackage {
                 setColor(Color.parseColor("#14191F"))
                 setStroke(dp(act, 2), Color.parseColor("#00E5A0"))
             }
-            elevation = 20f
+            elevation = 24f
         }
         val lp = FrameLayout.LayoutParams(size, size).apply {
             leftMargin = dp(act, 14)
@@ -409,8 +445,10 @@ class ChessHook : IXposedHookLoadPackage {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    v.x = (ev.rawX + dX).coerceIn(0f, (decor.width - v.width).toFloat())
-                    v.y = (ev.rawY + dY).coerceIn(0f, (decor.height - v.height).toFloat())
+                    val maxX = (decor.width - v.width).coerceAtLeast(0).toFloat()
+                    val maxY = (decor.height - v.height).coerceAtLeast(0).toFloat()
+                    v.x = (ev.rawX + dX).coerceIn(0f, maxX)
+                    v.y = (ev.rawY + dY).coerceIn(0f, maxY)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -437,6 +475,7 @@ class ChessHook : IXposedHookLoadPackage {
         val root = FrameLayout(act).apply {
             setBackgroundColor(Color.argb(135, 0, 0, 0))
             isClickable = true
+            z = 1000f
             setOnClickListener { toggleMenu(act, decor) }
         }
 
@@ -530,6 +569,7 @@ class ChessHook : IXposedHookLoadPackage {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        root.bringToFront()
         menuContainer = root
     }
 
