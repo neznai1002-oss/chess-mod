@@ -32,30 +32,26 @@ class MainActivity : Activity() {
             text = "ChessMod"
             textSize = 26f
             setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, 50)
+            setPadding(0, 0, 0, 40)
         }
 
-        val swHint = Switch(this).apply {
-            text = "Подсказчик лучшего хода (Toast)"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean("best_move", true)
-            setPadding(0, 20, 0, 20)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("best_move", checked).apply()
+        fun makeSwitch(label: String, key: String, def: Boolean): Switch {
+            return Switch(this).apply {
+                text = label
+                textSize = 17f
+                setTextColor(Color.WHITE)
+                isChecked = prefs.getBoolean(key, def)
+                setPadding(0, 18, 0, 18)
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.edit().putBoolean(key, checked).apply()
+                }
             }
         }
 
-        val swBot = Switch(this).apply {
-            text = "Тупой бот (поддаётся)"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean("dumb_bot", false)
-            setPadding(0, 20, 0, 50)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("dumb_bot", checked).apply()
-            }
-        }
+        val swHint = makeSwitch("Зелёная подсветка + Toast", "best_move", true)
+        val swAuto = makeSwitch("Автоходьба (Auto-Move)", "auto_move", false)
+        val swBlack = makeSwitch("Я играю за чёрных (перевернуть)", "play_black", false)
+        val swBot = makeSwitch("Тупой бот (поддаётся)", "dumb_bot", false)
 
         val btnLaunch = Button(this).apply {
             text = "Открыть Chess"
@@ -68,6 +64,8 @@ class MainActivity : Activity() {
 
         layout.addView(title)
         layout.addView(swHint)
+        layout.addView(swAuto)
+        layout.addView(swBlack)
         layout.addView(swBot)
         layout.addView(btnLaunch)
         setContentView(layout)
