@@ -60,8 +60,8 @@ class ChessHook : IXposedHookLoadPackage {
     private var floatingBtn: TextView? = null
     private var menuContainer: FrameLayout? = null
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val calcExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val calcExecutor by lazy { Executors.newSingleThreadExecutor() }
     private val engineSearchDepth = AtomicInteger(0)
 
     private val burstLock = Any()
