@@ -8,123 +8,264 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
 class ChessHook : IXposedHookLoadPackage {
 
-    // Настройки меню (хранятся в памяти и применяются мгновенно)
     object Cfg {
         var enabled = true
-        var depth = 3                // Глубина (1..5)
-        var autoMove = false         // Автоход
-        var speedMode = 0            // 0 = Обычный (600мс), 1 = Пуля (180мс), 2 = Своя
-        var customDelayMs = 400L
-        var playBlack = false        // Перевернуть доску
-        var dumbBot = false          // Тупой бот
+        var depth = 3                // 1..5
+        var autoMove = false
+        var autoDrag = false         // false = Тап-тап, true = Свайп (перетаскивание)
+        var speedMode = 0            // 0 = Обычный (550мс), 1 = Пуля (180мс), 2 = Момент (60мс)
+        var playBlack = false
+        var dumbBot = false
 
         var visualStyle = 0          // 0 = Стрелки, 1 = Квадраты, 2 = Пульс, 3 = Кристалл
-        var rainbow = false          // Радужный режим
+        var rainbow = false
+        var yOffsetDp = 0            // Калибровка доски по вертикали (-120..+120 dp)
+        var showCalibFrame = false
+
         var colorFrom = Color.parseColor("#00E5A0")
         var colorTo = Color.parseColor("#00C8FF")
-        var colorArrow = Color.parseColor("#7C4DFF")
+        var colorArrow = Color.parseColor("#00E5A0")
 
-        var circleSizeDp = 48
+        var circleSizeDp = 50
         var hideCircle = false
     }
 
+    private val prefs by lazy {
+        XSharedPreferences("com.finis.chessmod", "maga_prefs").apply { makeWorldReadable() }
+    }
+
+    private var exploitActive = false
     private var currentActivity: WeakReference<Activity>? = null
     private var overlayView: BoardOverlayView? = null
     private var floatingBtn: TextView? = null
     private var menuContainer: FrameLayout? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val calcExecutor = Executors.newSingleThreadExecutor()
+    private val engineSearchDepth = AtomicInteger(0)
+
+    // Фильтр реального хода (отсекает проверку легальных ходов)
+    private val burstLock = Any()
+    private val burstArgCounts = IdentityHashMap<Any, Int>()
+    private var burstFirstResult: Any? = null
+    private var burstRunnable: Runnable? = null
+
+    private var lastStateKey = ""
+    private var lastBestFrom: String? = null
+    private var lastBestTo: String? = null
+    private var lastAutoMovedKey = ""
     private var lastAutoMoveTime = 0L
+
     private val moveRegex = Regex("move=([a-h][1-8])([a-h][1-8])")
+    private val fenTurnRegex = Regex("\\s([wb])\\s[KQkq-]+\\s")
+    private val wordTurnRegex = Regex("(?:turn|side|color|active)\\w*\\s*=\\s*(WHITE|BLACK|W|B)", RegexOption.IGNORE_CASE)
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.jacobstinson.chess") return
         val cl = lpparam.classLoader
 
+        // 1. Запуск оверлея при переходе из лаунчера
         XposedHelpers.findAndHookMethod(
             Activity::class.java, "onResume",
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val act = param.thisObject as? Activity ?: return
                     currentActivity = WeakReference(act)
-                    Handler(Looper.getMainLooper()).post { attachUi(act) }
+
+                    val fromIntent = act.intent?.getBooleanExtra("maga_exploit", false) == true
+                    if (fromIntent) {
+                        exploitActive = true
+                    } else {
+                        prefs.reload()
+                        if (prefs.file.canRead()) {
+                            exploitActive = prefs.getBoolean("exploit_enabled", exploitActive)
+                        }
+                    }
+
+                    mainHandler.post {
+                        if (exploitActive) attachUi(act) else detachUi(act)
+                    }
                 }
             }
         )
 
-        // Тупой бот
+        // 2. Блок рекурсии: отмечаем, когда движок w0.j0.d считает дерево ходов
+        val j0Class = XposedHelpers.findClass("w0.j0", cl)
+        try {
+            XposedHelpers.findAndHookMethod(
+                j0Class, "d",
+                "yf.e",
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        engineSearchDepth.incrementAndGet()
+                    }
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (engineSearchDepth.decrementAndGet() < 0) engineSearchDepth.set(0)
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("MagaCheat j0 hook err: ${t.message}")
+        }
+
+        // 3. Тупой бот
         XposedHelpers.findAndHookMethod(
             "wf.b", cl, "a", "yf.m",
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (!Cfg.dumbBot) return
+                    if (!exploitActive || !Cfg.dumbBot) return
                     val score = param.result as? Int ?: return
                     param.result = -score
                 }
             }
         )
 
-        // Подсказчик + визуал + автоход
-        val j0Class = XposedHelpers.findClass("w0.j0", cl)
+        // 4. Отлов реального изменения позиции (без лагов и фейковых веток)
         XposedHelpers.findAndHookMethod(
             "yf.p", cl, "i", "yf.e", "yf.f", Boolean::class.javaPrimitiveType,
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!exploitActive) return
                     if (!Cfg.enabled && !Cfg.autoMove) return
-                    val newState = param.result ?: return
-                    val d = Cfg.depth.coerceIn(1, 5)
+                    if (engineSearchDepth.get() > 0) return
 
-                    Thread {
-                        try {
-                            val moves = XposedHelpers.callStaticMethod(
-                                j0Class, "d", newState, d, false, 0, 5
-                            ) as? List<*> ?: return@Thread
+                    val inputState = param.args[0] ?: return
+                    val resultState = param.result ?: return
 
-                            val best = moves.firstOrNull()?.toString() ?: return@Thread
-                            val match = moveRegex.find(best) ?: return@Thread
-                            val fromSq = match.groupValues[1]
-                            val toSq = match.groupValues[2]
-
-                            Handler(Looper.getMainLooper()).post {
-                                val act = currentActivity?.get() ?: return@post
-                                attachUi(act)
-                                val rect = findBoardRect(act)
-                                if (Cfg.enabled) {
-                                    overlayView?.updateMove(rect, fromSq, toSq, Cfg.playBlack)
-                                }
-                                if (Cfg.autoMove) {
-                                    val now = System.currentTimeMillis()
-                                    val delay = when (Cfg.speedMode) {
-                                        1 -> 180L
-                                        2 -> Cfg.customDelayMs
-                                        else -> 600L
-                                    }
-                                    if (now - lastAutoMoveTime > delay + 500L) {
-                                        lastAutoMoveTime = now
-                                        performAutoMove(act, rect, fromSq, toSq, Cfg.playBlack, delay)
-                                    }
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            XposedBridge.log("ChessHook err: ${e.message}")
+                    synchronized(burstLock) {
+                        if (burstFirstResult == null) {
+                            burstFirstResult = resultState
                         }
-                    }.start()
+                        burstArgCounts[inputState] = (burstArgCounts[inputState] ?: 0) + 1
+
+                        burstRunnable?.let { mainHandler.removeCallbacks(it) }
+                        val r = Runnable { processBurst(j0Class) }
+                        burstRunnable = r
+                        mainHandler.postDelayed(r, 150L)
+                    }
                 }
             }
         )
     }
+
+    private fun processBurst(j0Class: Class<*>) {
+        val realState: Any = synchronized(burstLock) {
+            var bestArg: Any? = null
+            var bestCount = 0
+            for ((st, cnt) in burstArgCounts) {
+                if (cnt > bestCount) {
+                    bestCount = cnt
+                    bestArg = st
+                }
+            }
+            val firstRes = burstFirstResult
+            burstArgCounts.clear()
+            burstFirstResult = null
+            burstRunnable = null
+
+            when {
+                bestCount >= 2 && bestArg != null -> bestArg
+                firstRes != null -> firstRes
+                else -> return
+            }
+        }
+
+        val stateKey = realState.toString()
+        if (stateKey == lastStateKey) return
+        lastStateKey = stateKey
+
+        val depth = Cfg.depth.coerceIn(1, 5)
+        calcExecutor.execute {
+            try {
+                val moves = XposedHelpers.callStaticMethod(
+                    j0Class, "d", realState, depth, false, 0, 5
+                ) as? List<*> ?: return@execute
+
+                val best = moves.firstOrNull()?.toString() ?: return@execute
+                val match = moveRegex.find(best) ?: return@execute
+                val fromSq = match.groupValues[1]
+                val toSq = match.groupValues[2]
+
+                val isWhiteTurn = detectWhiteTurn(stateKey)
+                val isMyTurn = when (isWhiteTurn) {
+                    true -> !Cfg.playBlack
+                    false -> Cfg.playBlack
+                    null -> true
+                }
+
+                mainHandler.post {
+                    val act = currentActivity?.get() ?: return@post
+                    if (!exploitActive) return@post
+                    attachUi(act)
+
+                    lastBestFrom = fromSq
+                    lastBestTo = toSq
+
+                    val rect = findBoardRect(act)
+                    if (Cfg.enabled) {
+                        overlayView?.updateMove(rect, fromSq, toSq, Cfg.playBlack)
+                    }
+                    floatingBtn?.text = "$fromSq\n$toSq"
+                    floatingBtn?.textSize = 11f
+
+                    if (Cfg.autoMove && isMyTurn && stateKey != lastAutoMovedKey) {
+                        val now = System.currentTimeMillis()
+                        val delay = when (Cfg.speedMode) {
+                            1 -> 180L
+                            2 -> 60L
+                            else -> 550L
+                        }
+                        if (now - lastAutoMoveTime > delay + 450L) {
+                            lastAutoMoveTime = now
+                            lastAutoMovedKey = stateKey
+                            performAutoMove(act, rect, fromSq, toSq, Cfg.playBlack, delay)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                XposedBridge.log("MagaCheat calc err: ${e.message}")
+            }
+        }
+    }
+
+    private fun detectWhiteTurn(stateStr: String): Boolean? {
+        fenTurnRegex.find(stateStr)?.let {
+            return it.groupValues[1] == "w"
+        }
+        wordTurnRegex.find(stateStr)?.let {
+            val v = it.groupValues[1].uppercase()
+            return v == "WHITE" || v == "W"
+        }
+        if (stateStr.contains("isWhiteTurn=true", true)) return true
+        if (stateStr.contains("isWhiteTurn=false", true)) return false
+        return null
+    }
+
+    private fun dp(ctx: Context, v: Int): Int =
+        (v * ctx.resources.displayMetrics.density).toInt()
 
     private fun attachUi(act: Activity) {
         val decor = act.window.decorView as? FrameLayout ?: return
@@ -149,8 +290,15 @@ class ChessHook : IXposedHookLoadPackage {
         updateCircleAppearance(act)
     }
 
-    private fun dp(ctx: Context, v: Int): Int =
-        (v * ctx.resources.displayMetrics.density).toInt()
+    private fun detachUi(act: Activity) {
+        val decor = act.window.decorView as? FrameLayout ?: return
+        overlayView?.let { decor.removeView(it) }
+        floatingBtn?.let { decor.removeView(it) }
+        menuContainer?.let { decor.removeView(it) }
+        overlayView = null
+        floatingBtn = null
+        menuContainer = null
+    }
 
     private fun updateCircleAppearance(act: Activity) {
         val btn = floatingBtn ?: return
@@ -159,26 +307,27 @@ class ChessHook : IXposedHookLoadPackage {
         lp.width = size
         lp.height = size
         btn.layoutParams = lp
-        btn.alpha = if (Cfg.hideCircle) 0.08f else 0.92f
+        btn.alpha = if (Cfg.hideCircle) 0.12f else 0.94f
     }
 
     private fun createFloatingButton(act: Activity, decor: FrameLayout): TextView {
         val size = dp(act, Cfg.circleSizeDp)
         val btn = TextView(act).apply {
-            text = "♞"
-            textSize = 20f
+            text = "МЧ"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1E2428"))
+                setColor(Color.parseColor("#14191F"))
                 setStroke(dp(act, 2), Color.parseColor("#00E5A0"))
             }
-            elevation = 16f
+            elevation = 20f
         }
         val lp = FrameLayout.LayoutParams(size, size).apply {
-            leftMargin = dp(act, 16)
-            topMargin = dp(act, 120)
+            leftMargin = dp(act, 14)
+            topMargin = dp(act, 110)
         }
         btn.layoutParams = lp
 
@@ -202,7 +351,7 @@ class ChessHook : IXposedHookLoadPackage {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (abs(ev.rawX - downX) < 15 && abs(ev.rawY - downY) < 15) {
+                    if (abs(ev.rawX - downX) < 18 && abs(ev.rawY - downY) < 18) {
                         toggleMenu(act, decor)
                     }
                     true
@@ -215,13 +364,15 @@ class ChessHook : IXposedHookLoadPackage {
 
     private fun toggleMenu(act: Activity, decor: FrameLayout) {
         if (menuContainer != null && menuContainer?.parent == decor) {
+            Cfg.showCalibFrame = false
+            overlayView?.invalidate()
             decor.removeView(menuContainer)
             menuContainer = null
             return
         }
 
         val root = FrameLayout(act).apply {
-            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            setBackgroundColor(Color.argb(135, 0, 0, 0))
             isClickable = true
             setOnClickListener { toggleMenu(act, decor) }
         }
@@ -230,23 +381,22 @@ class ChessHook : IXposedHookLoadPackage {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(act, 16), dp(act, 16), dp(act, 16), dp(act, 16))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#181D20"))
-                cornerRadius = dp(act, 16).toFloat()
-                setStroke(dp(act, 1), Color.parseColor("#2E383E"))
+                setColor(Color.parseColor("#161B22"))
+                cornerRadius = dp(act, 18).toFloat()
+                setStroke(dp(act, 1), Color.parseColor("#00E5A0"))
             }
             isClickable = true
         }
 
-        // Шапка
         val header = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(act).apply {
-            text = "ChessMod Menu"
+            text = "мага Читы уцы"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#00E5A0"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val closeBtn = TextView(act).apply {
@@ -260,7 +410,6 @@ class ChessHook : IXposedHookLoadPackage {
         header.addView(closeBtn)
         card.addView(header)
 
-        // Вкладки
         val tabBar = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(act, 12), 0, dp(act, 12))
@@ -276,13 +425,13 @@ class ChessHook : IXposedHookLoadPackage {
             tabButtons.forEachIndexed { i, tv ->
                 tv.setTextColor(if (i == idx) Color.parseColor("#00E5A0") else Color.GRAY)
                 tv.background = GradientDrawable().apply {
-                    setColor(if (i == idx) Color.parseColor("#253035") else Color.TRANSPARENT)
+                    setColor(if (i == idx) Color.parseColor("#232C36") else Color.TRANSPARENT)
                     cornerRadius = dp(act, 8).toFloat()
                 }
             }
             contentBox.removeAllViews()
             when (idx) {
-                0 -> buildMatchTab(act, contentBox)
+                0 -> buildMatchTab(act, decor, contentBox)
                 1 -> buildVisualTab(act, contentBox)
                 2 -> buildExtraTab(act, contentBox)
             }
@@ -306,7 +455,7 @@ class ChessHook : IXposedHookLoadPackage {
         selectTab(0)
 
         val cardLp = FrameLayout.LayoutParams(
-            dp(act, 310),
+            dp(act, 320),
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER
         )
@@ -324,10 +473,10 @@ class ChessHook : IXposedHookLoadPackage {
     private fun addSwitchRow(act: Activity, parent: LinearLayout, label: String, init: Boolean, onChange: (Boolean) -> Unit) {
         val sw = Switch(act).apply {
             text = label
-            textSize = 15f
+            textSize = 14f
             setTextColor(Color.WHITE)
             isChecked = init
-            setPadding(0, dp(act, 8), 0, dp(act, 8))
+            setPadding(0, dp(act, 7), 0, dp(act, 7))
             setOnCheckedChangeListener { _, checked -> onChange(checked) }
         }
         parent.addView(sw)
@@ -336,14 +485,14 @@ class ChessHook : IXposedHookLoadPackage {
     private fun addChipGroup(act: Activity, parent: LinearLayout, items: List<String>, selected: Int, onSelect: (Int) -> Unit) {
         val row = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(act, 6), 0, dp(act, 10))
+            setPadding(0, dp(act, 5), 0, dp(act, 9))
         }
         val views = mutableListOf<TextView>()
         fun update(sel: Int) {
             views.forEachIndexed { i, tv ->
                 tv.setTextColor(if (i == sel) Color.BLACK else Color.WHITE)
                 tv.background = GradientDrawable().apply {
-                    setColor(if (i == sel) Color.parseColor("#00E5A0") else Color.parseColor("#2A3238"))
+                    setColor(if (i == sel) Color.parseColor("#00E5A0") else Color.parseColor("#252D37"))
                     cornerRadius = dp(act, 8).toFloat()
                 }
             }
@@ -369,17 +518,17 @@ class ChessHook : IXposedHookLoadPackage {
         parent.addView(row)
     }
 
-    private fun buildMatchTab(act: Activity, box: LinearLayout) {
+    private fun buildMatchTab(act: Activity, decor: FrameLayout, box: LinearLayout) {
         addSwitchRow(act, box, "Подсказка на доске", Cfg.enabled) {
             Cfg.enabled = it
             if (!it) overlayView?.clear()
         }
 
         val depthTxt = TextView(act).apply {
-            text = "Точность / Глубина: ${Cfg.depth}"
-            textSize = 14f
+            text = "Глубина расчёта: ${Cfg.depth}"
+            textSize = 13f
             setTextColor(Color.LTGRAY)
-            setPadding(0, dp(act, 6), 0, 0)
+            setPadding(0, dp(act, 4), 0, 0)
         }
         val depthSeek = SeekBar(act).apply {
             max = 4
@@ -387,7 +536,7 @@ class ChessHook : IXposedHookLoadPackage {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
                     Cfg.depth = p + 1
-                    depthTxt.text = "Точность / Глубина: ${Cfg.depth}"
+                    depthTxt.text = "Глубина расчёта: ${Cfg.depth}"
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -396,24 +545,67 @@ class ChessHook : IXposedHookLoadPackage {
         box.addView(depthTxt)
         box.addView(depthSeek)
 
-        addSwitchRow(act, box, "Играть автоматически", Cfg.autoMove) { Cfg.autoMove = it }
+        addSwitchRow(act, box, "Автоходьба (Auto-Move)", Cfg.autoMove) { Cfg.autoMove = it }
+
+        box.addView(TextView(act).apply {
+            text = "Способ автохода"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+        })
+        addChipGroup(act, box, listOf("Тап (клик)", "Свайп (драг)"), if (Cfg.autoDrag) 1 else 0) {
+            Cfg.autoDrag = (it == 1)
+        }
 
         box.addView(TextView(act).apply {
             text = "Скорость автохода"
-            textSize = 13f
+            textSize = 12f
             setTextColor(Color.LTGRAY)
         })
-        addChipGroup(act, box, listOf("Обычный", "Пуля", "Своя"), Cfg.speedMode) { Cfg.speedMode = it }
+        addChipGroup(act, box, listOf("Обычный", "Пуля", "Момент"), Cfg.speedMode) { Cfg.speedMode = it }
 
         addSwitchRow(act, box, "Я играю за чёрных", Cfg.playBlack) {
             Cfg.playBlack = it
-            overlayView?.invalidate()
+            val f = lastBestFrom
+            val t = lastBestTo
+            if (f != null && t != null) {
+                overlayView?.updateMove(findBoardRect(act), f, t, Cfg.playBlack)
+            }
         }
+
+        // Кнопка ручной проверки автохода
+        val btnStep = TextView(act).apply {
+            val moveLabel = if (lastBestFrom != null && lastBestTo != null) " ($lastBestFrom → $lastBestTo)" else ""
+            text = "▶ Сделать лучший ход сейчас$moveLabel"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0A1014"))
+            gravity = Gravity.CENTER
+            setPadding(dp(act, 10), dp(act, 11), dp(act, 10), dp(act, 11))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E5A0"))
+                cornerRadius = dp(act, 10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(act, 6) }
+            setOnClickListener {
+                val f = lastBestFrom
+                val t = lastBestTo
+                if (f != null && t != null) {
+                    toggleMenu(act, decor)
+                    performAutoMove(act, findBoardRect(act), f, t, Cfg.playBlack, 120L)
+                } else {
+                    Toast.makeText(act, "Сначала сделай любой ход в партии", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        box.addView(btnStep)
     }
 
     private fun buildVisualTab(act: Activity, box: LinearLayout) {
         box.addView(TextView(act).apply {
-            text = "Стиль визуала"
+            text = "Стиль подсветки"
             textSize = 13f
             setTextColor(Color.LTGRAY)
         })
@@ -426,27 +618,51 @@ class ChessHook : IXposedHookLoadPackage {
             Cfg.rainbow = it
             overlayView?.invalidate()
         }
+
+        val yTxt = TextView(act).apply {
+            text = "Калибровка доски (сдвиг Y): ${Cfg.yOffsetDp} dp"
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(act, 10), 0, 0)
+        }
+        val ySeek = SeekBar(act).apply {
+            max = 240
+            progress = (Cfg.yOffsetDp + 120).coerceIn(0, 240)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    Cfg.yOffsetDp = p - 120
+                    Cfg.showCalibFrame = true
+                    yTxt.text = "Калибровка доски (сдвиг Y): ${Cfg.yOffsetDp} dp"
+                    val rect = findBoardRect(act)
+                    overlayView?.updateRectOnly(rect)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        box.addView(yTxt)
+        box.addView(ySeek)
     }
 
     private fun buildExtraTab(act: Activity, box: LinearLayout) {
-        addSwitchRow(act, box, "Тупой бот (слабые ходы)", Cfg.dumbBot) { Cfg.dumbBot = it }
-        addSwitchRow(act, box, "Скрыть кружок (прозрачный)", Cfg.hideCircle) {
+        addSwitchRow(act, box, "Тупой бот (поддаётся)", Cfg.dumbBot) { Cfg.dumbBot = it }
+        addSwitchRow(act, box, "Полупрозрачный кружок", Cfg.hideCircle) {
             Cfg.hideCircle = it
             updateCircleAppearance(act)
         }
 
         val sizeTxt = TextView(act).apply {
             text = "Размер кружка: ${Cfg.circleSizeDp} dp"
-            textSize = 14f
+            textSize = 13f
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(act, 8), 0, 0)
         }
         val sizeSeek = SeekBar(act).apply {
             max = 40
-            progress = (Cfg.circleSizeDp - 30).coerceIn(0, 40)
+            progress = (Cfg.circleSizeDp - 32).coerceIn(0, 40)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
-                    Cfg.circleSizeDp = p + 30
+                    Cfg.circleSizeDp = p + 32
                     sizeTxt.text = "Размер кружка: ${Cfg.circleSizeDp} dp"
                     updateCircleAppearance(act)
                 }
@@ -456,24 +672,46 @@ class ChessHook : IXposedHookLoadPackage {
         }
         box.addView(sizeTxt)
         box.addView(sizeSeek)
+
+        val btnCloseOverlay = TextView(act).apply {
+            text = "✕ Выключить оверлей"
+            textSize = 13f
+            setTextColor(Color.parseColor("#FF6B6B"))
+            gravity = Gravity.CENTER
+            setPadding(dp(act, 10), dp(act, 12), dp(act, 10), dp(act, 12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A1B1E"))
+                cornerRadius = dp(act, 10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(act, 14) }
+            setOnClickListener {
+                exploitActive = false
+                detachUi(act)
+            }
+        }
+        box.addView(btnCloseOverlay)
     }
 
     private fun findBoardRect(act: Activity): Rect {
         val decor = act.window.decorView
+        val offsetPx = dp(act, Cfg.yOffsetDp)
         val found = findSquareView(decor, decor.width)
         if (found != null) {
             val loc = IntArray(2)
-            found.getLocationOnScreen(loc)
-            return Rect(loc[0], loc[1], loc[0] + found.width, loc[1] + found.height)
+            found.getLocationInWindow(loc)
+            return Rect(loc[0], loc[1] + offsetPx, loc[0] + found.width, loc[1] + found.height + offsetPx)
         }
         val w = decor.width
-        val top = (decor.height - w) / 2
+        val top = (decor.height - w) / 2 + offsetPx
         return Rect(0, top, w, top + w)
     }
 
     private fun findSquareView(v: View, screenW: Int): View? {
         if (v is BoardOverlayView || v == floatingBtn || v == menuContainer || v.visibility != View.VISIBLE) return null
-        if (v.width > screenW * 0.8 && abs(v.width - v.height) < 25) return v
+        if (v.width > screenW * 0.85 && abs(v.width - v.height) < 30) return v
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) {
                 val res = findSquareView(v.getChildAt(i), screenW)
@@ -492,22 +730,72 @@ class ChessHook : IXposedHookLoadPackage {
         return Pair(x, y)
     }
 
+    private fun obtainTouch(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float): MotionEvent {
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = 1.0f
+            size = 1.0f
+        })
+        return MotionEvent.obtain(
+            downTime, eventTime, action, 1, props, coords,
+            0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+        )
+    }
+
+    private fun dispatch(act: Activity, ev: MotionEvent) {
+        try {
+            act.window.decorView.dispatchTouchEvent(ev)
+        } finally {
+            ev.recycle()
+        }
+    }
+
+    private fun sendRealTap(act: Activity, x: Float, y: Float, startDelay: Long) {
+        mainHandler.postDelayed({
+            val downTime = SystemClock.uptimeMillis()
+            dispatch(act, obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, x, y))
+            mainHandler.postDelayed({
+                val upTime = SystemClock.uptimeMillis()
+                dispatch(act, obtainTouch(downTime, upTime, MotionEvent.ACTION_UP, x, y))
+            }, 55L)
+        }, startDelay)
+    }
+
+    private fun sendRealDrag(act: Activity, x1: Float, y1: Float, x2: Float, y2: Float, startDelay: Long) {
+        mainHandler.postDelayed({
+            val downTime = SystemClock.uptimeMillis()
+            dispatch(act, obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1))
+
+            val steps = 8
+            val stepMs = 22L
+            for (i in 1..steps) {
+                val frac = i.toFloat() / steps
+                val cx = x1 + (x2 - x1) * frac
+                val cy = y1 + (y2 - y1) * frac
+                mainHandler.postDelayed({
+                    dispatch(act, obtainTouch(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy))
+                }, i * stepMs)
+            }
+            mainHandler.postDelayed({
+                dispatch(act, obtainTouch(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2))
+            }, (steps + 1) * stepMs)
+        }, startDelay)
+    }
+
     private fun performAutoMove(act: Activity, rect: Rect, fromSq: String, toSq: String, flip: Boolean, delay: Long) {
         val (x1, y1) = squareCenter(rect, fromSq, flip)
         val (x2, y2) = squareCenter(rect, toSq, flip)
-        val handler = Handler(Looper.getMainLooper())
-        handler.postDelayed({ sendTap(act, x1, y1) }, delay)
-        handler.postDelayed({ sendTap(act, x2, y2) }, delay + 160L)
-    }
-
-    private fun sendTap(act: Activity, x: Float, y: Float) {
-        val now = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
-        val up = MotionEvent.obtain(now, now + 35, MotionEvent.ACTION_UP, x, y, 0)
-        act.dispatchTouchEvent(down)
-        act.dispatchTouchEvent(up)
-        down.recycle()
-        up.recycle()
+        if (Cfg.autoDrag) {
+            sendRealDrag(act, x1, y1, x2, y2, delay)
+        } else {
+            sendRealTap(act, x1, y1, delay)
+            sendRealTap(act, x2, y2, delay + 190L)
+        }
     }
 
     class BoardOverlayView(ctx: Context) : View(ctx) {
@@ -519,11 +807,23 @@ class ChessHook : IXposedHookLoadPackage {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
 
+        init {
+            isClickable = false
+            isFocusable = false
+        }
+
+        override fun onTouchEvent(event: MotionEvent?): Boolean = false
+
         fun updateMove(rect: Rect, from: String, to: String, isFlip: Boolean) {
             boardRect = rect
             fromSq = from
             toSq = to
             flip = isFlip
+            invalidate()
+        }
+
+        fun updateRectOnly(rect: Rect) {
+            boardRect = rect
             invalidate()
         }
 
@@ -541,8 +841,17 @@ class ChessHook : IXposedHookLoadPackage {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (!Cfg.enabled) return
             val rect = boardRect ?: return
+
+            if (Cfg.showCalibFrame) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 6f
+                paint.color = Color.YELLOW
+                paint.alpha = 220
+                canvas.drawRect(rect, paint)
+            }
+
+            if (!Cfg.enabled) return
             val f = fromSq ?: return
             val t = toSq ?: return
             val cell = rect.width() / 8f
@@ -563,11 +872,16 @@ class ChessHook : IXposedHookLoadPackage {
 
             when (Cfg.visualStyle) {
                 0 -> { // Стрелки
+                    paint.style = Paint.Style.FILL
+                    paint.color = cFrom; paint.alpha = 70
+                    canvas.drawRoundRect(r1, 8f, 8f, paint)
+                    paint.color = cTo; paint.alpha = 85
+                    canvas.drawRoundRect(r2, 8f, 8f, paint)
+
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = cell * 0.16f
                     paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = cArrow
-                    paint.alpha = 215
+                    paint.color = cArrow; paint.alpha = 220
                     canvas.drawLine(r1.centerX(), r1.centerY(), r2.centerX(), r2.centerY(), paint)
 
                     val angle = atan2((r2.centerY() - r1.centerY()).toDouble(), (r2.centerX() - r1.centerX()).toDouble())
@@ -588,9 +902,9 @@ class ChessHook : IXposedHookLoadPackage {
                 }
                 1 -> { // Квадраты
                     paint.style = Paint.Style.FILL
-                    paint.color = cFrom; paint.alpha = 120
+                    paint.color = cFrom; paint.alpha = 125
                     canvas.drawRoundRect(r1, 12f, 12f, paint)
-                    paint.color = cTo; paint.alpha = 140
+                    paint.color = cTo; paint.alpha = 145
                     canvas.drawRoundRect(r2, 12f, 12f, paint)
                 }
                 2 -> { // Пульс
@@ -598,9 +912,9 @@ class ChessHook : IXposedHookLoadPackage {
                     val radius = cell * (0.28f + pulse * 0.18f)
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 10f
-                    paint.color = cFrom; paint.alpha = 220
+                    paint.color = cFrom; paint.alpha = 225
                     canvas.drawCircle(r1.centerX(), r1.centerY(), radius, paint)
-                    paint.color = cTo; paint.alpha = 220
+                    paint.color = cTo; paint.alpha = 225
                     canvas.drawCircle(r2.centerX(), r2.centerY(), radius, paint)
                     postInvalidateOnAnimation()
                 }
